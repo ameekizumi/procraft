@@ -156,12 +156,53 @@ pub(crate) fn heat_said() -> String {
 #[uniffi::export]
 pub fn log_state(kind: String, value: String) {
     with_heat(|heat| heat.told(&kind, &value, Instant::now()));
+    if kind == "thermal" {
+        // a device slowed down by its own heat: each frame lays less (see `procraft_gpu::set_pace_most`)
+        procraft_gpu::set_pace_most(pace_most_for_heat(&value));
+    }
     let line = {
         let mut states = STATES.lock().unwrap_or_else(PoisonError::into_inner);
         states.get_or_insert_with(States::default).tell(&kind, &value, Instant::now())
     };
     if let Some(line) = line {
         log::info!(target: "state", "{line}");
+    }
+}
+
+/// The most GPU time a render that shows the canvas gives the stamps it lays, ms, with the device's
+/// thermal state as the platform says it (`"none (0)"` … `"shutdown (6)"`): the whole 150 ms while
+/// it runs cool (see `canvas::PACED_MOST_MS`), less as it runs hot. A phone of 3 GB RAM (a Helio
+/// MT6769, a Mali-G52) whose system had slowed it down for the whole 45 minutes of a session (severe)
+/// held the canvas 240 to 772 ms a frame with wet brushes: a share of 150 ms of work was more than
+/// any frame it showed within, and every touch waited on the lock the frame held. Not told (the
+/// desktop), or "unknown": the whole, as before.
+pub(crate) fn pace_most_for_heat(thermal: &str) -> f64 {
+    match thermal_level(thermal) {
+        Some(0 | 1) | None => 150.0,
+        Some(2) => 110.0,
+        Some(3) => 75.0,
+        Some(_) => 50.0,
+    }
+}
+
+/// The number a thermal state says (`"severe (3)"` → 3), or its name where the number is none.
+/// None: not a thermal state this knows (`"unknown (-1)"`, empty).
+fn thermal_level(thermal: &str) -> Option<u32> {
+    let said = thermal.trim();
+    if let Some((_, rest)) = said.split_once('(')
+        && let Some(level) = rest.split(')').next().and_then(|n| n.trim().parse::<u32>().ok())
+    {
+        return Some(level);
+    }
+    match said.split(['(', ' ']).next().unwrap_or("").to_ascii_lowercase().as_str() {
+        "none" => Some(0),
+        "light" => Some(1),
+        "moderate" => Some(2),
+        "severe" => Some(3),
+        "critical" => Some(4),
+        "emergency" => Some(5),
+        "shutdown" => Some(6),
+        _ => None,
     }
 }
 
@@ -421,6 +462,28 @@ pub(crate) fn plugin_took(id: &str, what: &str, took: Duration) {
 mod tests {
     use super::*;
     use crate::held::FRAME_THREAD;
+
+    /// A hot device is given less GPU work a frame: the whole share while it runs cool, less as it
+    /// runs hot, and the whole again where no platform told it (the desktop) or told "unknown".
+    #[test]
+    fn a_hot_device_is_given_less_gpu_work_a_frame() {
+        assert_eq!(pace_most_for_heat("none (0)"), 150.0);
+        assert_eq!(pace_most_for_heat("light (1)"), 150.0);
+        assert_eq!(pace_most_for_heat("moderate (2)"), 110.0);
+        assert_eq!(pace_most_for_heat("severe (3)"), 75.0);
+        assert_eq!(pace_most_for_heat("critical (4)"), 50.0);
+        assert_eq!(pace_most_for_heat("emergency (5)"), 50.0);
+        assert_eq!(pace_most_for_heat("shutdown (6)"), 50.0);
+        assert!(pace_most_for_heat("severe (3)") < pace_most_for_heat("moderate (2)"));
+        assert!(pace_most_for_heat("critical (4)") < pace_most_for_heat("severe (3)"));
+        assert_eq!(pace_most_for_heat("unknown (-1)"), 150.0);
+        assert_eq!(pace_most_for_heat("moderate"), 110.0, "its name without a number");
+        assert_eq!(pace_most_for_heat(""), 150.0);
+        assert_eq!(pace_most_for_heat("something else"), 150.0);
+        // (never less than the least a GPU is given a frame: see procraft_gpu::PACE_MOST_LEAST_MS)
+        assert!(pace_most_for_heat("shutdown (6)") >= procraft_gpu::PACE_MOST_LEAST_MS);
+        assert!(pace_most_for_heat("none (0)") <= 150.0);
+    }
 
     /// A state is told as it starts and as it changes, never again unchanged; changes in a burst
     /// wait for the latest, told with how many there were, or as the log is shared.

@@ -231,14 +231,31 @@ pub(crate) fn package_says(bytes: &[u8]) -> (String, [u8; 4]) {
 
 /// Packages made on the CPU from what an artwork's folder says: its name, and a colour of its file
 /// (another each time it is saved differently). Busy only the first `busy` times it is asked.
+/// `asked` counts every ask, busy or not, and `times` says when each was.
 #[derive(Default)]
 pub(crate) struct CpuPackages {
     pub(crate) made: AtomicU32,
     busy: AtomicU32,
+    asked: AtomicU32,
+    times: Mutex<Vec<Instant>>,
+}
+
+impl CpuPackages {
+    /// How many times the package was asked for, busy or not.
+    fn asked(&self) -> u32 {
+        self.asked.load(Ordering::Relaxed)
+    }
+
+    /// When each ask was, oldest first.
+    fn ask_times(&self) -> Vec<Instant> {
+        locked(&self.times).clone()
+    }
 }
 
 impl MakesPackages for CpuPackages {
     fn make(&self, _: Option<Arc<CanvasSession>>, dir: &Path, to: &Path) -> Result<bool, String> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        locked(&self.times).push(Instant::now());
         let busy = self.busy.load(Ordering::Relaxed);
         if busy > 0 && self.busy.compare_exchange(busy, busy - 1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
             return Ok(false);
@@ -1203,6 +1220,67 @@ fn a_busy_artwork_is_written_once_it_can_be() {
         assert_eq!(app.folder_files().keys().collect::<Vec<_>>(), ["Busy.procraft"]);
         assert_eq!(app.access.writes.load(Ordering::Relaxed), 1);
     });
+}
+
+/// An artwork busy each time it is looked at is looked at again later and later: twice as long
+/// each time, never longer than the wait after a save — not in a tight loop, and never a package
+/// asked for again and again in the middle of painting.
+#[test]
+fn a_busy_artwork_is_looked_at_again_later_each_time() {
+    let app = App::new("backoff", &["keep_artworks"]);
+    let timing = Timing {
+        settle: Duration::from_millis(200),
+        left: Duration::from_millis(50),
+        longest: Duration::from_secs(10),
+        again: Duration::from_millis(10),
+    };
+    app.folders().use_maker(Arc::clone(&app.cpu) as Arc<dyn MakesPackages>, timing);
+    let dir = app.artwork("Backoff", [9, 9, 9, 255]);
+    app.cpu.busy.store(4, Ordering::Relaxed);
+    app.saved(&dir);
+    assert_eq!(app.cpu.made.load(Ordering::Relaxed), 1, "written once it was no longer busy");
+    let times = app.cpu.ask_times();
+    assert_eq!(times.len(), 5, "four looks it was busy on, and the one that made it: {:?}", app.cpu.asked());
+    // the waits after each busy look: 10 ms × 2, × 4, × 8, × 16 (still under the 200 ms a save waits)
+    for (i, pair) in times.windows(2).enumerate() {
+        let waited = pair[1].duration_since(pair[0]);
+        let wanted = Duration::from_millis(10 * (1 << (i + 1)));
+        assert!(waited >= wanted, "the wait after busy look {} was {waited:?}, wanted at least {wanted:?}", i + 1);
+    }
+}
+
+/// Saves that keep coming closer together than the wait after one are one look once they stop:
+/// after a look the artwork was busy on, its wait begins anew, so the longest wait (a look at most
+/// so long after the wait began) never pulls a look forward into the middle of painting — no
+/// storm of packages made and spoilt, as the log of a phone running short of memory showed.
+#[test]
+fn a_busy_artwork_is_not_asked_for_again_and_again_while_saves_keep_coming() {
+    let app = App::new("storm", &["keep_artworks"]);
+    let timing = Timing {
+        settle: Duration::from_millis(150),
+        left: Duration::from_millis(50),
+        longest: Duration::from_millis(300),
+        again: Duration::from_millis(10),
+    };
+    app.folders().use_maker(Arc::clone(&app.cpu) as Arc<dyn MakesPackages>, timing);
+    let dir = app.artwork("Storm", [7, 7, 7, 255]);
+    app.cpu.busy.store(1000, Ordering::Relaxed);
+    // a second of saves 50 ms apart (the artwork busy at each look)
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(1000) {
+        app.folders().artwork_saved(Weak::new(), &dir);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let asked = app.cpu.asked();
+    println!("{asked} looks in a second of saves 50 ms apart");
+    // with the wait begun anew: a look every longest (300 ms) there or so; without it, one per
+    // retry (10 ms) at the least, and one at each save, from the first longest on
+    assert!(asked <= 8, "{asked} looks at the artwork in a second of saves: a storm of packages");
+    // once the saves stop and the artwork is free, the package is made
+    app.cpu.busy.store(0, Ordering::Relaxed);
+    assert!(app.folders().wait_done(Duration::from_secs(10)));
+    assert_eq!(app.cpu.made.load(Ordering::Relaxed), 1);
+    assert_eq!(app.folder_files().keys().collect::<Vec<_>>(), ["Storm.procraft"]);
 }
 
 #[test]

@@ -73,6 +73,7 @@ pub use canvas::{
     CanvasPaper, CarryFault, DisplayCheck, GREY_LOOK, PYRAMID_LEVELS, STROKES_AT_ONCE, ViewLook, pyramid_levels,
 };
 pub use canvas::{PlaceFault, RuleFault, SecondWaited, WaitsFault, WindowFault, WindowStep, Windows};
+pub use canvas::{PACE_MOST_LEAST_MS, set_pace_most};
 pub use choice::{
     GpuMemory, best_gpu, choose_gpu, gpu_memory, gpus_to_choose, know_gpu_memory, passed_over, prefer_gpu,
     preferred_gpu,

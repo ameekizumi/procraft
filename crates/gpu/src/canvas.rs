@@ -192,6 +192,12 @@ const RELAY_SEND_EVERY: std::time::Duration = std::time::Duration::from_micros(1
 /// Paced by the GPU's time alone, a frame after a shape of such a brush was dragged about went on
 /// recording them for a minute on a tablet.
 const RECORD_MOST: std::time::Duration = std::time::Duration::from_millis(PACED_MOST_MS as u64);
+/// How long a render that shows the canvas goes on recording a stroke's stamps now: [`RECORD_MOST`]
+/// while the device is cool, the shorter pace (see [`pace_most_ms`]) while the core has cut it for
+/// a device that runs hot.
+fn record_most_now() -> std::time::Duration {
+    std::time::Duration::from_secs_f64(pace_most_ms() / 1000.0).min(RECORD_MOST)
+}
 
 /// The most pieces of work a share of a stroke laid with nothing shown sends (see
 /// [`Canvas::render_share`]), and how long it records: few and short enough that whoever lays it
@@ -211,6 +217,45 @@ const SHARE_RECORD: std::time::Duration = std::time::Duration::from_millis(16);
 /// behind the pen wherever its work took a GPU longer than that, or the GPU seemed slower than it
 /// was, and caught up only once the pen lifted.
 const PACED_MOST_MS: f64 = 150.0;
+/// The most GPU time a render that shows the canvas gives the stamps it lays, as the device is now,
+/// tenths of a millisecond: the whole [`PACED_MOST_MS`] while it runs cool, less while the core
+/// has cut it for a device that runs hot (see [`set_pace_most`]).
+static PACE_MOST_TENTHS: AtomicU64 = AtomicU64::new(1500);
+/// The least the pace is cut to on a hot device (see [`set_pace_most`]).
+pub const PACE_MOST_LEAST_MS: f64 = 40.0;
+
+/// Sets the most GPU time a render that shows the canvas gives the stamps it lays, ms (clamped to
+/// [`PACE_MOST_LEAST_MS`]..[`PACED_MOST_MS`]): the core keeps it shorter while the device runs hot
+/// (`watch_notes::log_state`). A phone of 3 GB RAM (a Helio MT6769, a Mali-G52) whose system had
+/// slowed it down for the whole 45 minutes of a session (thermal severe) held the canvas 240 to
+/// 772 ms a frame with wet brushes on a canvas of 3840×1620: a share of 150 ms of work was more
+/// than any frame it showed within, and every touch waited on the lock the frame held (the app's
+/// thread kept from answering 3 times in 11 s, the longest 660 ms).
+pub fn set_pace_most(ms: f64) {
+    let bounded = if ms.is_finite() { ms.clamp(PACE_MOST_LEAST_MS, PACED_MOST_MS) } else { PACED_MOST_MS };
+    PACE_MOST_TENTHS.store((bounded * 10.0).round() as u64, Ordering::Relaxed);
+}
+
+/// The most GPU time a render that shows the canvas gives the stamps it lays now, ms (see
+/// [`set_pace_most`]).
+#[cfg(not(test))]
+fn pace_most_ms() -> f64 {
+    PACE_MOST_TENTHS.load(Ordering::Relaxed) as f64 / 10.0
+}
+
+/// The most GPU time a render that shows the canvas gives the stamps it lays now, ms: in tests
+/// each thread the whole [`PACED_MOST_MS`] unless it set its own (`TEST_PACE_MOST_TENTHS`).
+#[cfg(test)]
+fn pace_most_ms() -> f64 {
+    TEST_PACE_MOST_TENTHS.with(std::cell::Cell::get).map_or(PACED_MOST_MS, |tenths| tenths as f64 / 10.0)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// What this thread's tests take the pace as, tenths of a millisecond, in place of the device's.
+    static TEST_PACE_MOST_TENTHS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 /// The least work of paint laid in place a render lays however slow the GPU seems (see
 /// [`WORK_AT_ONCE`]): a few stamps of a big wet brush (a GPU's speed seen late, or with other work,
 /// can seem slower than it is).
@@ -320,7 +365,7 @@ pub struct ShareSaid {
 /// frame lays several times that: it reaches what the GPU gets through in a few frames.
 fn least_within(least: u64, rate: Option<f64>) -> u64 {
     match rate {
-        Some(rate) if rate.is_finite() && rate >= 0.0 => least.min((rate * PACED_MOST_MS) as u64),
+        Some(rate) if rate.is_finite() && rate >= 0.0 => least.min((rate * pace_most_ms()) as u64),
         _ => least,
     }
 }
@@ -379,7 +424,7 @@ impl Seen {
         }
         // (twice the newest render's work in a render's share of the GPU)
         let newest = self.0.back().map_or(0.0, |&(w, _)| w as f64);
-        let twice = (2.0 * newest / PACED_MOST_MS).max(rate);
+        let twice = (2.0 * newest / pace_most_ms()).max(rate);
         // (work too alike to tell the work's pace from the render's own while by, or no more time
         // for more work, the render's own while all of it: more laid next, to tell it)
         if (sww / n).sqrt() < mean_w / 4.0 || swt <= 0.0 {
@@ -399,11 +444,11 @@ impl Seen {
 /// alone. Lowered only by the newest render, where it laid at least half of what is kept and took
 /// two shares longer than the quickest kept: to half its work.
 fn kept_beside_after(kept: u64, seen: &Seen) -> u64 {
-    let proven = |&(w, t): &(u64, f64)| seen.0.iter().any(|&(lw, lt)| lw <= w / 2 && t <= lt + PACED_MOST_MS);
+    let proven = |&(w, t): &(u64, f64)| seen.0.iter().any(|&(lw, lt)| lw <= w / 2 && t <= lt + pace_most_ms());
     let kept = seen.0.iter().filter(|s| proven(s)).map(|&(w, _)| w).fold(kept, u64::max);
     let quickest = seen.0.iter().map(|&(_, t)| t).fold(f64::INFINITY, f64::min);
     match seen.0.back() {
-        Some(&(w, t)) if w >= kept / 2 && w <= kept && t > quickest + 2.0 * PACED_MOST_MS => kept.min(w / 2),
+        Some(&(w, t)) if w >= kept / 2 && w <= kept && t > quickest + 2.0 * pace_most_ms() => kept.min(w / 2),
         _ => kept,
     }
 }
@@ -1515,7 +1560,7 @@ fn rate_looked_at(rate: Option<f64>, work: u64, ms: f64, done: bool) -> f64 {
 /// waiting, of which renders before left `held`: all that came since and half of what was left,
 /// `least` at least, and no more than the GPU gets through in [`PACED_MOST_MS`] at `rate`.
 fn paced_most(rate: f64, queued: u64, held: u64, least: u64) -> u64 {
-    let most = ((rate * PACED_MOST_MS) as u64).max(least);
+    let most = ((rate * pace_most_ms()) as u64).max(least);
     queued.saturating_sub(held).saturating_add(held / 2).clamp(least, most)
 }
 
@@ -1533,10 +1578,11 @@ fn paced_most(rate: f64, queued: u64, held: u64, least: u64) -> u64 {
 /// render's share with the GPU at it all the while, no more is kept than it then gets through
 /// within one; done by a later look with the GPU maybe idle meanwhile, the look tells nothing.
 fn kept_up_after(kept: u64, work: u64, ms: f64, done: bool, busy: bool) -> u64 {
-    if ms <= PACED_MOST_MS {
+    let share = pace_most_ms();
+    if ms <= share {
         if done { kept.max(work) } else { kept }
     } else if !done || busy {
-        kept.min((work as f64 * PACED_MOST_MS / ms) as u64)
+        kept.min((work as f64 * share / ms) as u64)
     } else {
         kept
     }
@@ -6115,7 +6161,7 @@ impl Canvas {
             first_whole: false,
             relaying: false,
             drawn_replaced: false,
-            record_most: RECORD_MOST,
+            record_most: record_most_now(),
             a_share: false,
             relay_sent: None,
             relay_budget: u64::MAX,
@@ -11306,7 +11352,7 @@ impl Canvas {
         // render's own while, twice the work for a share longer at most, half as much)
         let kept = if self.pieces_proven { self.kept_up_floor(false) } else { 0 };
         let beside = if self.pieces_proven && self.dry_floor() > 0 { self.kept_beside / 2 } else { 0 };
-        let proven = (kept.max(beside) as f64 * PIECE_MOST_MS / PACED_MOST_MS) as u64;
+        let proven = (kept.max(beside) as f64 * PIECE_MOST_MS / pace_most_ms()) as u64;
         (
             within(self.in_place_rate_set.or(in_place), 0, PACED_WORK),
             within(self.dry_rate_set.or(dry), proven, DRY_LEAST),
@@ -11670,7 +11716,7 @@ impl Canvas {
                 // while its paint laid in place took the render)
                 let least = self.least_share(IN_PLACE_LEAST, in_place_beside, self.in_place_rate_set.is_some());
                 let past_both = spent_ms > 0.0
-                    && spent_ms + ms > PACED_MOST_MS
+                    && spent_ms + ms > pace_most_ms()
                     && in_place_laid.saturating_add(work) > least.max(self.kept_up_floor(true))
                     && (in_place_laid > 0 || least == IN_PLACE_LEAST);
                 if past_own || past_both {
@@ -11688,7 +11734,7 @@ impl Canvas {
                 let past_own = dry_laid > 0 && dry_laid.saturating_add(work) > dry_within(dry_reached);
                 let least = self.least_share(DRY_LEAST, dry_beside, self.dry_rate_set.is_some());
                 let past_both = spent_ms > 0.0
-                    && spent_ms + ms > PACED_MOST_MS
+                    && spent_ms + ms > pace_most_ms()
                     && dry_laid.saturating_add(work) > least.max(self.dry_floor())
                     && (dry_laid > 0 || least == DRY_LEAST);
                 if past_own || past_both {
@@ -23732,6 +23778,35 @@ mod tests {
         assert_eq!(paced_most(0.0, 1 << 30, 0, gl(0.0)), 0, "the first piece is laid all the same");
         assert_eq!(gl(1e6), least, "a fast GPU's least share as it is");
         assert_eq!(super::least_within(least, None), least, "not seen yet");
+    }
+
+    /// A device running hot is given less GPU work a render: the core cuts the pace the stamps get
+    /// (see `set_pace_most`), and a render lays less of what waits, within the least.
+    #[test]
+    fn a_hot_device_is_given_less_work_a_render() {
+        use std::sync::atomic::Ordering;
+        let least = 1000;
+        let (rate, waiting) = (100.0, 1u64 << 30);
+        super::TEST_PACE_MOST_TENTHS.with(|t| t.set(Some(1500)));
+        let cool = super::paced_most(rate, waiting, 0, least);
+        super::TEST_PACE_MOST_TENTHS.with(|t| t.set(Some(750)));
+        let hot = super::paced_most(rate, waiting, 0, least);
+        super::TEST_PACE_MOST_TENTHS.with(|t| t.set(None));
+        assert_eq!(cool, 15_000, "150 ms of the GPU at 100 work a ms");
+        assert_eq!(hot, 7_500, "75 ms of it");
+        // what the core sets: held to the least on a device all but too hot, to the whole on a cool
+        // one; a number that is none (not a number) leaves the whole
+        super::set_pace_most(75.0);
+        assert_eq!(super::PACE_MOST_TENTHS.load(Ordering::Relaxed), 750);
+        super::set_pace_most(1.0);
+        assert_eq!(super::PACE_MOST_TENTHS.load(Ordering::Relaxed), (super::PACE_MOST_LEAST_MS * 10.0) as u64);
+        super::set_pace_most(f64::NAN);
+        assert_eq!(super::PACE_MOST_TENTHS.load(Ordering::Relaxed), (super::PACED_MOST_MS * 10.0) as u64);
+        super::set_pace_most(10_000.0);
+        assert_eq!(super::PACE_MOST_TENTHS.load(Ordering::Relaxed), (super::PACED_MOST_MS * 10.0) as u64);
+        // as it was for the rest of the tests
+        super::set_pace_most(super::PACED_MOST_MS);
+        assert!(super::PACE_MOST_LEAST_MS < super::PACED_MOST_MS);
     }
 
     /// A render's work seen done gives the GPU's rate; still being done (on OpenGL), the rate kept

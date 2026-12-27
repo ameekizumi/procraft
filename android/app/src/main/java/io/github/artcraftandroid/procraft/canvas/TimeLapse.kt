@@ -94,10 +94,38 @@ class TimeLapse(artwork: File) {
     /**
      * Keeps [session]'s canvas as the next frame, unless it is the same as the last; the picture never leaves the core.
      * While the canvas is drawn, the frame that has laid the change takes it and this returns at once; whether one was
-     * asked for or kept. Once enough frames wait as pictures, they are made into a video in the background ([packIfDue]).
+     * asked for or kept. Once enough frames wait as pictures, they are made into a video when the painting pauses
+     * ([mayPack]).
      */
-    fun recordFrom(session: io.github.artcraftandroid.procraft.core.CanvasSession): Boolean =
-        session.recordTimeLapse(core).also { packIfDue() }
+    fun recordFrom(session: io.github.artcraftandroid.procraft.core.CanvasSession): Boolean {
+        askedAt = android.os.SystemClock.elapsedRealtime()
+        val asked = session.recordTimeLapse(core)
+        packIfDue()
+        return asked
+    }
+
+    /** Whether the app is in front (the person looking at the canvas): the background's videos wait while the painting goes on. */
+    @Volatile
+    private var appShown = true
+
+    /** When a frame was last asked for (SystemClock.elapsedRealtime), as [mayPack] reads it. */
+    @Volatile
+    private var askedAt = android.os.SystemClock.elapsedRealtime()
+
+    /** A check put off until the painting may have paused is waiting to run. */
+    private val recheckScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** Where a check put off runs (a video, not the canvas's thread). */
+    private val rechecker = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /**
+     * The app came to the front or went behind: behind, the frames that wait become a video at once
+     * (nobody is drawing then, and the videos no longer take the CPU of a phone that is painting).
+     */
+    fun appVisibility(front: Boolean) {
+        appShown = front
+        if (!front) packIfDue()
+    }
 
     /** The artwork was left: nothing more is made of it in the background. */
     @Volatile
@@ -116,15 +144,26 @@ class TimeLapse(artwork: File) {
      * The frames waiting as pictures made into one more video on a thread of its own, behind what
      * is drawn, once the core says enough wait: so a long session's pictures don't pile up on the
      * storage until the artwork is shared or left. Made as a share makes them, their pictures then
-     * gone once read back. It stops for a share, an export or leaving, which make what it left.
+     * gone once read back. It stops for a share, an export or leaving, which make what it left —
+     * and for a stroke, while the painting goes on (see [mayPack]).
      */
     private fun packIfDue() {
-        if (closed || packing.get() || !core.packDue() || !packing.compareAndSet(false, true)) return
+        if (closed || packing.get() || !core.packDue()) return
+        if (!mayPack(appShown, askedAt, android.os.SystemClock.elapsedRealtime())) {
+            recheckOncePaused()
+            return
+        }
+        if (!packing.compareAndSet(false, true)) return
         val started = Thread({
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
             // (out of memory too: nothing else would catch it on a thread of its own, and the app would end)
             anyFailure({ e -> AppLog.w("ProCraft", "the time-lapse's frames couldn't be made into a video in the background", e) }) {
-                synchronized(packLock) { intoVideos("the background", {}) { !closed && waiting.get() == 0 } }
+                synchronized(packLock) {
+                    intoVideos("the background", {}) {
+                        !closed && waiting.get() == 0 &&
+                            mayPack(appShown, askedAt, android.os.SystemClock.elapsedRealtime())
+                    }
+                }
             }
             packing.set(false)
         }, "time-lapse videos")
@@ -133,6 +172,19 @@ class TimeLapse(artwork: File) {
         } catch (e: Throwable) {
             packing.set(false)
             AppLog.w("ProCraft", "the time-lapse's background videos couldn't start", e)
+        }
+    }
+
+    /** Looks again once the painting has paused long enough for the videos to be made ([mayPack]). */
+    private fun recheckOncePaused() {
+        if (closed || !recheckScheduled.compareAndSet(false, true)) return
+        val since = android.os.SystemClock.elapsedRealtime() - askedAt
+        val wait = (PACK_AFTER_PAUSE_MS - since).coerceIn(1_000L, 30_000L)
+        try {
+            rechecker.postDelayed({ recheckScheduled.set(false); packIfDue() }, wait)
+        } catch (e: RuntimeException) {
+            recheckScheduled.set(false)
+            AppLog.w("ProCraft", "the time-lapse's videos were not looked at again", e)
         }
     }
 
@@ -330,6 +382,13 @@ class TimeLapse(artwork: File) {
         closed = true
         forgetClips()
     }
+
+    /**
+     * Lets go of the pictures read from its videos (their frames' bitmaps, the readers and the
+     * decoder): for the app going behind, so the system has less to end the app for while it is
+     * away. Nothing is lost; they are read again when next wanted.
+     */
+    fun letGoOfPictures() = forgetClips()
 
     /**
      * The frames as an H.264 MP4 at [out], opening with the intro (the finished artwork dissolving
