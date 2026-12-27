@@ -13,7 +13,7 @@ class MemoryBudgetTest {
     fun aPhoneWithRoomToSpareGivesAQuarterOfItsMemory() {
         val total = 3 * gib
         assertEquals(total / 4, texturesBudgetBytes(total, 2 * gib))
-        assertEquals(total / 4, texturesBudgetBytes(total, 0), "nothing known of what is free")
+        assertEquals("nothing known of what is free", total / 4, texturesBudgetBytes(total, 0))
     }
 
     @Test
