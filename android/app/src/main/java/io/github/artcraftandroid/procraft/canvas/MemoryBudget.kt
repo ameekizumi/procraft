@@ -18,7 +18,8 @@ internal const val KEPT_FOR_SYSTEM_BYTES = 512L * 1024 * 1024
  * is free, the layers not worked on are parked (kept compressed off the GPU) before the system
  * runs short rather than after.
  *
- * [totalMem] and [availMem] are ActivityManager.MemoryInfo's (bytes); [availMem] 0: not known yet.
+ * [totalMem] and [availMem] are ActivityManager.MemoryInfo's (bytes); [availMem] 0 or less: not
+ * known yet.
  */
 internal fun texturesBudgetBytes(totalMem: Long, availMem: Long): Long {
     if (totalMem <= 0) return 0

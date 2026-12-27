@@ -31,7 +31,7 @@ class MemoryBudgetTest {
         // (the budget 0 would keep every layer on the GPU: the same sixteenth at the least)
         assertEquals(total / 16, texturesBudgetBytes(total, 600 * mib))
         assertEquals(total / 16, texturesBudgetBytes(total, 1))
-        assertEquals(total / 16, texturesBudgetBytes(total, -5))
+        assertEquals("not a number of bytes known", total / 4, texturesBudgetBytes(total, -5))
         assertTrue(texturesBudgetBytes(total, 200 * mib) > 0)
     }
 
