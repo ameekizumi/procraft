@@ -174,3 +174,10 @@ jobs:
             done
           done
           echo "every library's segments are aligned to 16 KB"
+      - name: Keep the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: procraft-apk-${{ github.sha }}
+          path: android/app/build/outputs/apk/full/release/app-full-release.apk
+          if-no-files-found: error
+          retention-days: 30

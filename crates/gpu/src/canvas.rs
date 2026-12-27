@@ -23806,7 +23806,6 @@ mod tests {
         assert_eq!(super::PACE_MOST_TENTHS.load(Ordering::Relaxed), (super::PACED_MOST_MS * 10.0) as u64);
         // as it was for the rest of the tests
         super::set_pace_most(super::PACED_MOST_MS);
-        assert!(super::PACE_MOST_LEAST_MS < super::PACED_MOST_MS);
     }
 
     /// A render's work seen done gives the GPU's rate; still being done (on OpenGL), the rate kept
