@@ -81,6 +81,34 @@ object AppLog {
     }
 
     /**
+     * Where the app's memory is held now, into the log: the resident set, the Java heap in use and
+     * its most, and the system's own split of the rest (the Java heap, native heap, graphics, code
+     * and stack it accounts for). A log of a phone of 3 GB said the app held 1039 MB resident with
+     * only 294 MB of it on the canvas, and nothing said where the rest was.
+     */
+    fun memoryBreakdown(context: Context) {
+        if (!kept) return
+        val rt = Runtime.getRuntime()
+        val used = (rt.totalMemory() - rt.freeMemory()) shr 20
+        val held = rt.totalMemory() shr 20
+        val most = rt.maxMemory() shr 20
+        val rss = runCatching {
+            File("/proc/self/status").useLines { lines -> lines.firstOrNull { it.startsWith("VmRSS:") } }
+        }.getOrNull()?.removePrefix("VmRSS:")?.trim()
+        val info = runCatching {
+            (context.applicationContext ?: context).getSystemService(ActivityManager::class.java)
+                ?.getProcessMemoryInfo(intArrayOf(android.os.Process.myPid()))?.firstOrNull()
+        }.getOrNull()
+        val parts = listOf("summary.java-heap", "summary.native-heap", "summary.graphics", "summary.code", "summary.stack")
+            .mapNotNull { key -> info?.getMemoryStat(key)?.toLongOrNull()?.let { "${key.removePrefix("summary.")} ${it shr 10} MB" } }
+        i(
+            "memory",
+            "rss ${rss ?: "?"}; java heap $used MB used, $held MB held of $most MB most" +
+                if (parts.isEmpty()) "" else "; " + parts.joinToString(", "),
+        )
+    }
+
+    /**
      * The log to share, as one text file among the files the app hands to others (see the core's
      * write_log_to_share); none if it couldn't be written.
      */

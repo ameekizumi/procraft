@@ -1018,6 +1018,16 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         session === s && s.editsSaved() != s.edits()
     }
 
+    /**
+     * Every minute while an artwork is open and the app is in front, where the app's memory is held
+     * into the log (see [AppLog.memoryBreakdown]): the peak the log tells of says what the canvas
+     * holds and nothing of the rest.
+     */
+    private val memoryWatch = WhileNeeded(viewModelScope, MEMORY_LOG_MS, Dispatchers.IO) {
+        AppLog.memoryBreakdown(getApplication())
+        session != null
+    }
+
     /** How many times the open artwork was opened again after the graphics stopped, as last read. */
     private var reopenedSeen = 0uL
 
@@ -1061,8 +1071,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         timeLapse?.appVisibility(front)
         if (front) {
             failureWatch.resume()
+            memoryWatch.resume()
         } else {
             failureWatch.pause()
+            memoryWatch.pause()
             stopPlaying()
             letGoForAway()
         }
@@ -5015,6 +5027,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
         s.useColourHistory(colourHistory)
         session = s
+        memoryWatch.poke()
         reopenedSeen = s.reopenedAfterLoss()
         val model = s.modelInfo()
         modelOpen = model != null
@@ -11983,6 +11996,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
         /** How often the open artwork's autosave is asked whether it failed. */
         const val SAVE_FAILURE_POLL_MS = 3_000L
+
+        /** How often, while an artwork is open and the app in front, where the app's memory is held is told. */
+        const val MEMORY_LOG_MS = 60_000L
 
         /** How near a slider value is on a notch (and is pulled onto it), and the most a slider takes. */
         const val NOTCH_NEAR = 0.04f
