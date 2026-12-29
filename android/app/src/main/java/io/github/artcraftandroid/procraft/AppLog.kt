@@ -100,12 +100,12 @@ object AppLog {
                 ?.getProcessMemoryInfo(intArrayOf(android.os.Process.myPid()))?.firstOrNull()
         }.getOrNull()
         val parts = listOf("summary.java-heap", "summary.native-heap", "summary.graphics", "summary.code", "summary.stack")
-            .mapNotNull { key -> info?.getMemoryStat(key)?.toLongOrNull()?.let { "${key.removePrefix("summary.")} ${it shr 10} MB" } }
-        i(
-            "memory",
-            "rss ${rss ?: "?"}; java heap $used MB used, $held MB held of $most MB most" +
-                if (parts.isEmpty()) "" else "; " + parts.joinToString(", "),
-        )
+            .mapNotNull { key ->
+                val mb = info?.getMemoryStat(key)?.toLongOrNull()?.let { it shr 10 } ?: return@mapNotNull null
+                "${key.removePrefix("summary.")} $mb MB" // i18n: literal (for the log)
+            }
+        val head = "rss ${rss ?: "?"}; java heap $used MB used, $held MB held of $most MB most" // i18n: literal (for the log)
+        i("memory", if (parts.isEmpty()) head else "$head; " + parts.joinToString(", "))
     }
 
     /**

@@ -1,0 +1,31 @@
+name: Bundle plugin
+
+# Builds a version 2 plugin to WebAssembly and packs it as the app bundles it. This fork's
+# storage-folder has its retries backed off (as the core's own folders' work has); the packed
+# .craft-plugin is kept as the run's artifact, to commit into crates/core/bundled-plugins with
+# its line in sources.txt (tools/pack_plugin.py's source_digest).
+on:
+  push:
+    paths:
+      - 'plugins/storage-folder/**'
+      - '.github/workflows/bundle-plugin.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  storage-folder:
+    name: Pack storage-folder
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.0"
+          targets: wasm32-unknown-unknown
+      - run: python3 tools/pack_plugin_v2.py plugins/storage-folder --out packed
+      - uses: actions/upload-artifact@v4
+        with:
+          name: storage-folder-craft-plugin
+          path: packed/io.github.artcraftandroid.storage-folder.procraft-plugin
