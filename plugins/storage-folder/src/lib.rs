@@ -52,6 +52,15 @@ const LONGEST: u32 = 120_000;
 const AGAIN: u32 = 2_000;
 /// How many times a document is tried again when it was busy each time it was looked at.
 const MOST_TRIES: u32 = 30;
+
+/// How long after a try that found the document busy the next is: twice as long each time it is
+/// busy again (`tries` is how many tries it has had), no longer than [`SETTLE`] — the wait after
+/// a save. A package made again and again in the middle of painting is read whole and written
+/// each time, and the next stroke spoils it (the core's own folders' work made 59 packages none
+/// of which could be kept, one every 4 s while the person painted).
+fn again_after(tries: u32) -> u32 {
+    AGAIN.saturating_mul(1u32 << tries.min(16)).min(SETTLE)
+}
 /// What a copy brought in beside a document changed on both sides is named after it with, and a
 /// video put there after its document.
 const COPY_NAMED: &str = "from folder";
@@ -68,12 +77,13 @@ const UNREACHABLE: &str =
     message("The storage folder can't be reached. Pick the folder again on its card to keep using it.");
 
 /// A document saved since it was last written there: the timers any of which writes it (its
-/// last save's, its first's at the longest, its leaving's, a try again's), and how many times it
-/// was tried.
+/// last save's, its first's at the longest, its leaving's), the timer of a try again after one
+/// that found it busy (`retry`, see [`again_after`]), and how many times it was tried.
 struct Waiting {
     document: String,
     settle: Option<u64>,
     others: Vec<u64>,
+    retry: Option<u64>,
     tries: u32,
 }
 
@@ -177,7 +187,12 @@ impl StorageFolder {
         let after = |ms: u32| timers::after(ms).ok();
         match self.waiting.iter_mut().find(|w| w.document == document) {
             Some(waiting) => {
+                // the wait begins anew here (see `again_after`): a try again waiting goes, and the
+                // wait after a save is set from now
                 if let Some(timer) = waiting.settle.take() {
+                    let _ = timers::cancel(timer);
+                }
+                if let Some(timer) = waiting.retry.take() {
                     let _ = timers::cancel(timer);
                 }
                 waiting.settle = after(SETTLE);
@@ -185,7 +200,7 @@ impl StorageFolder {
             None => {
                 let (settle, longest) = (after(SETTLE), after(LONGEST));
                 let others = longest.into_iter().collect();
-                self.waiting.push(Waiting { document: document.to_owned(), settle, others, tries: 0 });
+                self.waiting.push(Waiting { document: document.to_owned(), settle, others, retry: None, tries: 0 });
             }
         }
     }
@@ -198,27 +213,33 @@ impl StorageFolder {
     }
 
     /// Timer `timer` came: the document it waits for written there, tried again before long if it
-    /// was busy.
+    /// was busy (waiting twice as long each time it is busy again).
     fn timer_came(&mut self, timer: u64) {
-        let Some(at) = self.waiting.iter().position(|w| w.settle == Some(timer) || w.others.contains(&timer)) else {
+        let Some(at) = self
+            .waiting
+            .iter()
+            .position(|w| w.settle == Some(timer) || w.retry == Some(timer) || w.others.contains(&timer))
+        else {
             return;
         };
         let waiting = self.waiting.remove(at);
-        for other in waiting.settle.iter().chain(&waiting.others).filter(|t| **t != timer) {
+        for other in waiting.settle.iter().chain(&waiting.retry).chain(&waiting.others).filter(|t| **t != timer) {
             let _ = timers::cancel(*other);
         }
         if self.keep(&waiting.document) == Outcome::NotNow && waiting.tries < MOST_TRIES {
-            // saved again meanwhile: that one waits, as soon as this would have
-            let again = timers::after(AGAIN).ok();
-            match self.waiting.iter_mut().find(|w| w.document == waiting.document) {
-                Some(newer) => newer.others.extend(again),
-                None => self.waiting.push(Waiting {
-                    document: waiting.document,
-                    settle: None,
-                    others: again.into_iter().collect(),
-                    tries: waiting.tries + 1,
-                }),
+            // saved again meanwhile: that one waits after its own settle (as the core's own
+            // folders' work: nothing added beside it)
+            if self.waiting.iter().any(|w| w.document == waiting.document) {
+                return;
             }
+            let again = timers::after(again_after(waiting.tries + 1)).ok();
+            self.waiting.push(Waiting {
+                document: waiting.document,
+                settle: None,
+                others: Vec::new(),
+                retry: again,
+                tries: waiting.tries + 1,
+            });
         }
     }
 

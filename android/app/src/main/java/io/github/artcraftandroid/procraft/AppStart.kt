@@ -60,6 +60,7 @@ internal object AppStart {
     @Suppress("DEPRECATION")
     fun trim(context: Context, level: Int, session: CanvasSessionInterface?): Boolean {
         if (level != ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) AppLog.memoryWarning(trimLevelSaid(level), availableMb(context))
+        AppLog.memoryBreakdown(context)
         return trimSession(level, session)
     }
 

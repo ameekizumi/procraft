@@ -180,7 +180,8 @@ android {
     ndkVersion = "29.0.14206865"
 
     defaultConfig {
-        applicationId = "io.github.artcraftandroid.procraft"
+        // this fork's own app ID: its builds install beside the upstream ProCraft, never over it
+        applicationId = "io.github.ameekizumi.procraft"
         minSdk = minApi
         targetSdk = 36
         versionCode = appVersionCode
@@ -199,7 +200,7 @@ android {
         }
         create("pocket") {
             dimension = "edition"
-            applicationId = "io.github.artcraftandroid.procraftpocket"
+            applicationId = "io.github.ameekizumi.procraftpocket"
             versionCode = pocketVersionCode
             versionName = pocketVersion
         }

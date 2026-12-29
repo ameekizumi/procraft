@@ -5,8 +5,10 @@
 //! in whole, a file read out whole.
 //!
 //! - **Artworks kept there** (`artwork_saved`): after its saves, an artwork is written there as one
-//!   package, the file Share makes, once its saves stop for a while (and at most so long after the
-//!   first): from the artwork while it is open and nothing is under way on it, or from its folder
+//!   package, the file Share makes, once its saves stop for a while (and at most so long after its
+//!   wait began: a try that found it busy begins the wait anew, and the next try waits longer than
+//!   the one before, never longer than the wait after a save): from the artwork while it is open
+//!   and nothing is under way on it, or from its folder
 //!   once it is left. It is named after the artwork, and renamed with it (the file there renamed,
 //!   never a second written). Whether it changed goes by what it holds (see
 //!   `ArtworkFile::changes`), not by its being saved: one opened and left as it was isn't written
@@ -394,7 +396,8 @@ impl MakesPackages for SharePackages {
 }
 
 /// How long the work waits: after an artwork's last save, after it is left, at most after its
-/// first save waiting, and before an artwork that was busy is looked at again.
+/// wait began (a try that found the artwork busy begins it anew), and before an artwork that
+/// was busy is looked at again.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Timing {
     pub(crate) settle: Duration,
@@ -414,10 +417,22 @@ impl Default for Timing {
     }
 }
 
+/// How long after a try that found the artwork busy the next is: twice as long each time it is
+/// busy again (`tries` is how many tries it has had), no longer than [`Timing::settle`] — the
+/// wait after a save. A device short of memory and of time is not asked for a package again and
+/// again in the middle of painting: each ask reads the artwork and writes a package that the
+/// next stroke spoils (a run in the log made 59 packages none of which could be kept, one every
+/// 4 s while the person painted).
+fn retry_wait(timing: Timing, tries: u32) -> Duration {
+    let doubled = timing.again.saturating_mul(1u32 << tries.min(16));
+    doubled.min(timing.settle.max(timing.again))
+}
+
 /// Work waiting for a folder.
 enum Work {
     /// The artwork in `dir`, open as `session` while it is, saved since it was last written there:
-    /// waiting since `first`, tried `tries` times.
+    /// its wait began at `first` (when it was first saved, or when it was last tried), tried
+    /// `tries` times since.
     Artwork { dir: PathBuf, session: Weak<CanvasSession>, first: Instant, tries: u32 },
     /// A time-lapse video at `path`, of the artwork named `name`, to put in `target`.
     Video { path: PathBuf, name: String, target: Target },
@@ -753,12 +768,19 @@ impl Folders {
         #[cfg(test)]
         self.panic_if_asked();
         match job.work {
-            Work::Artwork { dir, session, first, tries } => {
+            Work::Artwork { dir, session, first: _, tries } => {
                 let target = self.target(Hook::ArtworkSaved)?;
                 let outcome = self.keep_artwork(&target, &dir, session.upgrade());
-                (outcome == Outcome::NotNow && tries < MOST_TRIES).then(|| Job {
-                    work: Work::Artwork { dir, session, first, tries: tries + 1 },
-                    due: Instant::now() + locked(&self.timing).again,
+                // (busy: looked at again before long, waiting longer each time it is busy
+                // again; the wait begins anew here, so a save's own wait counts from this try,
+                // not from a first save long past)
+                (outcome == Outcome::NotNow && tries < MOST_TRIES).then(|| {
+                    let timing = *locked(&self.timing);
+                    let now = Instant::now();
+                    Job {
+                        work: Work::Artwork { dir, session, first: now, tries: tries + 1 },
+                        due: now + retry_wait(timing, tries + 1),
+                    }
                 })
             }
             Work::Video { path, name, target } => {

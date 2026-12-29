@@ -153,7 +153,9 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Release APK and lint
         working-directory: android
-        run: ./gradlew --no-daemon :app:assembleFullRelease :app:lintFullRelease
+        # one ABI for the artifact this fork keeps (the phones it is tried on are arm64); the
+        # unit tests below build the x86_64 library as before
+        run: ./gradlew --no-daemon :app:assembleFullRelease :app:lintFullRelease -Pprocraft.abis=arm64-v8a
       - name: Unit tests
         working-directory: android
         run: ./gradlew --no-daemon :app:testFullDebugUnitTest -Pprocraft.abis=x86_64
@@ -174,3 +176,10 @@ jobs:
             done
           done
           echo "every library's segments are aligned to 16 KB"
+      - name: Keep the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: procraft-apk-arm64-${{ github.sha }}
+          path: android/app/build/outputs/apk/full/release/app-full-release.apk
+          if-no-files-found: error
+          retention-days: 30

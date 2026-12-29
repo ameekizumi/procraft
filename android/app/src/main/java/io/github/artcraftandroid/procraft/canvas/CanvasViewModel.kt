@@ -1018,6 +1018,16 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         session === s && s.editsSaved() != s.edits()
     }
 
+    /**
+     * Every minute while an artwork is open and the app is in front, where the app's memory is held
+     * into the log (see [AppLog.memoryBreakdown]): the peak the log tells of says what the canvas
+     * holds and nothing of the rest.
+     */
+    private val memoryWatch = WhileNeeded(viewModelScope, MEMORY_LOG_MS, Dispatchers.IO) {
+        AppLog.memoryBreakdown(getApplication())
+        session != null
+    }
+
     /** How many times the open artwork was opened again after the graphics stopped, as last read. */
     private var reopenedSeen = 0uL
 
@@ -1057,13 +1067,35 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         followStrokeSound()
         session?.setShown(front)
         pad?.setShown(front)
+        // behind the app, the time-lapse's waiting frames become a video at once; in front, once the painting pauses
+        timeLapse?.appVisibility(front)
         if (front) {
             failureWatch.resume()
+            memoryWatch.resume()
         } else {
             failureWatch.pause()
+            memoryWatch.pause()
             stopPlaying()
+            letGoForAway()
         }
         logActivity(front)
+    }
+
+    /**
+     * The app going behind: what is kept only to be quicker is let go, so the system has less to
+     * end the app for while it is away (a phone of 3 GB had it ended in the background four
+     * times, holding 787 to 1161 MB, and each return opened the artwork anew). The artwork stays
+     * open; what is let go is made again when next wanted: the sample strokes kept as pictures,
+     * the brushes' sample strokes' canvas (100 MB and more of the GPU's memory after a heavy
+     * set's), the canvas's spares and the GPU's kept buffers, and the time-lapse's pictures read
+     * from its videos.
+     */
+    private fun letGoForAway() {
+        letGoOfPreviews()
+        timeLapse?.letGoOfPictures()
+        val s = session ?: return
+        s.trimMemory()
+        viewModelScope.launch(Dispatchers.Default) { s.letGoOfPreviews() }
     }
 
     /** A touch landed on the canvas: the strokes' sound wakes if it rests. */
@@ -1829,13 +1861,16 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // artworks being opened, noted until they show: one the app ended while opening is asked
         // about when next picked, not opened at once into the same end
         io.github.artcraftandroid.procraft.core.setOpenMarksFile(File(app.filesDir, "opening.txt").path)
-        // layers may take half the device's memory, their textures a quarter: past that, those not
-        // worked on are kept compressed off the GPU until needed (set before Custom Canvas asks)
+        // layers may take a quarter of the device's memory, their textures a quarter of it or what the
+        // system has free now less what is kept for it: past that, those not worked on are kept
+        // compressed off the GPU until needed (set before Custom Canvas asks; see MemoryBudget.kt)
         val memory = android.app.ActivityManager.MemoryInfo()
         app.getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(memory)
         if (memory.totalMem > 0) {
-            io.github.artcraftandroid.procraft.core.setLayerBudget((memory.totalMem / 2).toULong())
-            io.github.artcraftandroid.procraft.core.setResidentBudget((memory.totalMem / 4).toULong())
+            io.github.artcraftandroid.procraft.core.setLayerBudget(layersBudgetBytes(memory.totalMem).toULong())
+            io.github.artcraftandroid.procraft.core.setResidentBudget(
+                texturesBudgetBytes(memory.totalMem, memory.availMem).toULong()
+            )
         }
     }
 
@@ -4988,9 +5023,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         timeLapse = (lapse ?: TimeLapse(dir)).also {
             timeLapseRecording = it.recording
             timeLapseRecorded = it.count > 0
+            it.appVisibility(inFront)
         }
         s.useColourHistory(colourHistory)
         session = s
+        memoryWatch.poke()
         reopenedSeen = s.reopenedAfterLoss()
         val model = s.modelInfo()
         modelOpen = model != null
@@ -11959,6 +11996,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
         /** How often the open artwork's autosave is asked whether it failed. */
         const val SAVE_FAILURE_POLL_MS = 3_000L
+
+        /** How often, while an artwork is open and the app in front, where the app's memory is held is told. */
+        const val MEMORY_LOG_MS = 60_000L
 
         /** How near a slider value is on a notch (and is pulled onto it), and the most a slider takes. */
         const val NOTCH_NEAR = 0.04f
